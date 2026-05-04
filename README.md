@@ -1,200 +1,213 @@
-#[cfg(test)]
-mod tests {
-    use soroban_sdk::{
-        testutils::{Address as _, AuthorizedFunction, AuthorizedInvocation},
-        token, Address, Env, IntoVal, String,
-    };
+# GigProof
 
-    use crate::{GigProofContract, GigProofContractClient, Status};
+> Milestone-based USDC escrow for student freelancers in Southeast Asia — built on Stellar Soroban.
 
-    // ── Helpers ────────────────────────────────────────────────────────────────
+---
 
-    /// Deploy a mock USDC token contract and return its address + admin client.
-    fn create_token<'a>(
-        env: &Env,
-        admin: &Address,
-    ) -> (Address, token::StellarAssetClient<'a>) {
-        let token_id = env.register_stellar_asset_contract_v2(admin.clone());
-        let token_address = token_id.address();
-        let sac_client = token::StellarAssetClient::new(env, &token_address);
-        (token_address, sac_client)
-    }
+## Problem
 
-    /// Standard test setup: env, student, client, funded USDC, contract client.
-    fn setup() -> (
-        Env,
-        Address,       // student
-        Address,       // client
-        Address,       // token
-        GigProofContractClient<'static>,
-    ) {
-        let env = Env::default();
-        env.mock_all_auths();
+A 20-year-old Filipino CS student freelancing loses 15–30% of ₱8,000/project earnings to platform fees and waits 7–14 days for payouts, making it impossible to cover tuition deadlines on time.
 
-        let student = Address::generate(&env);
-        let client_addr = Address::generate(&env);
-        let admin = Address::generate(&env);
+## Solution
 
-        let (token_addr, sac) = create_token(&env, &admin);
+GigProof lets a student create a Soroban escrow invoice that a client funds in USDC. Funds auto-release upon client approval — no middleman, settlement in seconds, fees under $0.01.
 
-        // Mint 1000 USDC (7 decimals) to the client so they can fund invoices.
-        sac.mint(&client_addr, &1_000_000_0000_i128);
+---
 
-        let contract_id = env.register(GigProofContract, ());
-        let contract_client = GigProofContractClient::new(&env, &contract_id);
+## Stellar Features Used
 
-        (env, student, client_addr, token_addr, contract_client)
-    }
+| Feature | Purpose |
+|---|---|
+| USDC transfers | Stable, dollar-pegged payment |
+| Soroban smart contracts | Escrow hold, milestone release, dispute flag |
+| Trustlines | Client wallet must hold USDC before funding |
 
-    // ── Test 1: Happy Path ─────────────────────────────────────────────────────
-    // Full MVP flow: create → fund → submit → approve → student receives USDC.
-    #[test]
-    fn test_happy_path_full_invoice_flow() {
-        let (env, student, client, token, contract) = setup();
+---
 
-        let amount: i128 = 100_000_0000; // 100 USDC
+## Vision & Purpose
 
-        // Student creates an invoice.
-        let invoice_id = contract.create_invoice(
-            &student,
-            &client,
-            &token,
-            &amount,
-            &String::from_str(&env, "Build a landing page MVP"),
-        );
+GigProof removes the two biggest barriers for student freelancers in SEA:
 
-        // Client funds the escrow.
-        contract.fund_invoice(&invoice_id);
+1. **Platform fees (15–30%)** that eat into tuition money
+2. **Payment delays (7–14 days)** that cause enrollment failures
 
-        // Student submits work.
-        contract.submit_work(&invoice_id);
+Settling on Stellar in seconds for fractions of a cent gives students the same payment certainty that credit card merchants take for granted — without requiring a bank account.
 
-        // Client approves → USDC released to student.
-        contract.approve_invoice(&invoice_id);
+---
 
-        // Verify the student received the USDC.
-        let token_client = token::Client::new(&env, &token);
-        let student_balance = token_client.balance(&student);
-        assert_eq!(student_balance, amount, "Student should have received 100 USDC");
+## Timeline
 
-        // Verify invoice status is Approved.
-        let invoice = contract.get_invoice(&invoice_id);
-        assert_eq!(invoice.status, Status::Approved);
-    }
+| Day | Goal |
+|---|---|
+| 1 | Scaffold contract, `create_invoice`, `fund_invoice` |
+| 2 | `submit_work`, `approve_invoice`, `dispute_invoice` |
+| 3 | 5 tests passing, deploy to testnet |
+| 4 | Web UI integration |
+| 5 | Demo polish & pitch |
 
-    // ── Test 2: Edge Case — Wrong Caller Cannot Approve ───────────────────────
-    // A random third party must not be able to approve and drain the escrow.
-    #[test]
-    #[should_panic(expected = "unauthorized")]
-    fn test_unauthorized_approval_is_rejected() {
-        let (env, student, client, token, contract) = setup();
+---
 
-        let amount: i128 = 50_000_0000; // 50 USDC
-        let attacker = Address::generate(&env);
+## Prerequisites
 
-        let invoice_id = contract.create_invoice(
-            &student,
-            &client,
-            &token,
-            &amount,
-            &String::from_str(&env, "Logo design"),
-        );
+```bash
+# Rust with Wasm target
+rustup target add wasm32-unknown-unknown
 
-        contract.fund_invoice(&invoice_id);
+# Stellar CLI (≥ 22.x matches SDK 22)
+cargo install --locked stellar-cli
+```
 
-        // Attempt to approve as an attacker — must panic.
-        // We override mock_all_auths and require explicit auth to test this.
-        env.set_auths(&[]);  // strip all blanket auth approvals
-        // Now calling approve_invoice as attacker (not the client) should fail.
-        contract.approve_invoice(&invoice_id); // panics: attacker ≠ invoice.client
-        let _ = attacker; // suppress unused warning
-    }
+> **Note:** This project uses `soroban-sdk 22.0.0` which ships the
+> `#[contractevent]` macro. Make sure your `stellar-cli` version matches.
 
-    // ── Test 3: State Verification After Funding ──────────────────────────────
-    // After fund_invoice, escrow holds USDC; student and client balances are correct.
-    #[test]
-    fn test_state_after_funding() {
-        let (env, student, client, token, contract) = setup();
+---
 
-        let amount: i128 = 200_000_0000; // 200 USDC
+## Build
 
-        let invoice_id = contract.create_invoice(
-            &student,
-            &client,
-            &token,
-            &amount,
-            &String::from_str(&env, "Full-stack web app"),
-        );
+```bash
+stellar contract build --manifest-path Cargo.toml
+# Output: target/wasm32v1-none/release/gig_proof.wasm
+```
 
-        let token_client = token::Client::new(&env, &token);
-        let client_before = token_client.balance(&client);
+---
 
-        contract.fund_invoice(&invoice_id);
+## Test
 
-        // Client's balance should decrease by `amount`.
-        let client_after = token_client.balance(&client);
-        assert_eq!(
-            client_before - client_after,
-            amount,
-            "Client should have sent the full amount to escrow"
-        );
+```bash
+cargo test
+# Expected output:
+# test tests::test_happy_path_full_invoice_flow          ... ok
+# test tests::test_unauthorized_address_cannot_approve   ... ok
+# test tests::test_state_after_funding                   ... ok
+# test tests::test_dispute_locks_funds                   ... ok
+# test tests::test_cannot_double_fund_invoice            ... ok
+```
 
-        // Invoice status must be Funded.
-        let invoice = contract.get_invoice(&invoice_id);
-        assert_eq!(invoice.status, Status::Funded);
+---
 
-        // Student has NOT received anything yet.
-        let student_balance = token_client.balance(&student);
-        assert_eq!(student_balance, 0, "Student should not have been paid yet");
-    }
+## Deploy to Testnet
 
-    // ── Test 4: Dispute Flow ──────────────────────────────────────────────────
-    // After a dispute, funds remain locked; status transitions to Disputed.
-    #[test]
-    fn test_dispute_locks_funds() {
-        let (env, student, client, token, contract) = setup();
+```bash
+# 1. Create and fund an identity
+stellar keys generate --global alice --network testnet
+stellar keys fund alice --network testnet
 
-        let amount: i128 = 80_000_0000; // 80 USDC
+# 2. Deploy
+stellar contract deploy \
+  --wasm target/wasm32v1-none/release/gig_proof.wasm \
+  --source alice \
+  --network testnet \
+  --alias gigproof-testnet
+# Prints: CONTRACT_ID
+```
 
-        let invoice_id = contract.create_invoice(
-            &student,
-            &client,
-            &token,
-            &amount,
-            &String::from_str(&env, "SEO article writing"),
-        );
+> **Tip — timeout on first deploy?** This is a known testnet issue.
+> The transaction usually lands anyway. Wait ~30 seconds, then run:
+> ```bash
+> stellar contract id --alias gigproof-testnet --network testnet
+> ```
+> If it prints an ID, the deploy succeeded. Re-run the deploy command
+> only if the ID is absent.
 
-        contract.fund_invoice(&invoice_id);
-        contract.dispute_invoice(&invoice_id);
+---
 
-        // Invoice must be in Disputed state.
-        let invoice = contract.get_invoice(&invoice_id);
-        assert_eq!(invoice.status, Status::Disputed);
+## Sample CLI Invocations
 
-        // Student has received nothing — funds remain in escrow.
-        let token_client = token::Client::new(&env, &token);
-        assert_eq!(token_client.balance(&student), 0);
-    }
+Replace placeholders with real values from your deployment.
 
-    // ── Test 5: Cannot Fund an Already-Funded Invoice ─────────────────────────
-    // Calling fund_invoice twice on the same invoice must be rejected.
-    #[test]
-    #[should_panic(expected = "Invoice must be Open to fund")]
-    fn test_cannot_double_fund_invoice() {
-        let (env, student, client, token, contract) = setup();
+### 1 — Student creates an invoice
 
-        let amount: i128 = 50_000_0000;
+```bash
+stellar contract invoke \
+  --id <CONTRACT_ID> \
+  --source alice \
+  --network testnet \
+  -- \
+  create_invoice \
+  --student <STUDENT_ADDRESS> \
+  --client <CLIENT_ADDRESS> \
+  --token <USDC_TOKEN_ADDRESS> \
+  --amount 100_0000000 \
+  --description "Build landing page MVP"
+# Returns: 0  (invoice_id)
+```
 
-        let invoice_id = contract.create_invoice(
-            &student,
-            &client,
-            &token,
-            &amount,
-            &String::from_str(&env, "Mobile UI design"),
-        );
+### 2 — Client funds the escrow
 
-        contract.fund_invoice(&invoice_id);
-        // Second fund call on a Funded invoice must panic.
-        contract.fund_invoice(&invoice_id);
-    }
-}
+```bash
+stellar contract invoke \
+  --id <CONTRACT_ID> \
+  --source client-key \
+  --network testnet \
+  -- \
+  fund_invoice \
+  --invoice_id 0
+```
+
+### 3 — Student submits work
+
+```bash
+stellar contract invoke \
+  --id <CONTRACT_ID> \
+  --source alice \
+  --network testnet \
+  -- \
+  submit_work \
+  --invoice_id 0
+```
+
+### 4 — Client approves → USDC released to student
+
+```bash
+stellar contract invoke \
+  --id <CONTRACT_ID> \
+  --source client-key \
+  --network testnet \
+  -- \
+  approve_invoice \
+  --invoice_id 0
+```
+
+### 5 — Read invoice state
+
+```bash
+stellar contract invoke \
+  --id <CONTRACT_ID> \
+  --network testnet \
+  -- \
+  get_invoice \
+  --invoice_id 0
+```
+
+---
+
+## Project Structure
+
+```
+gigproof/
+├── Cargo.toml
+├── README.md
+└── src/
+    ├── lib.rs      # Soroban contract
+    └── test.rs     # 5 unit tests
+```
+
+---
+
+## Changelog
+
+| Version | Change |
+|---|---|
+| 0.1.0 | Initial release with `env.events().publish()` |
+| 0.1.1 | Replaced deprecated `publish` with `#[contractevent]` macro; bumped SDK to 22.x |
+
+---
+
+## License
+
+MIT
+
+contract
+
+https://stellar.expert/explorer/testnet/tx/9e2a4b6d3b11d7f5351fef0181065d17661afa7e5e448765a9639d5e1900b8bb
+https://lab.stellar.org/r/testnet/contract/CD4QGWAORUAU7FRIWJIPVBNHZ7AQM3CTPUXH6NAPP2THQQOXA6OEJBPC
